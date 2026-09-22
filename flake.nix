@@ -125,6 +125,12 @@
                 config.treefmt.programs.clang-format.package
 
                 platformio
+
+                ((pkgs.octave.override { enableQt = true; }).withPackages (
+                  p: with p; [
+                    optim
+                  ]
+                ))
               ];
 
               shellHook =

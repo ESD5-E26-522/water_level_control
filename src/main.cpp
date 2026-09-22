@@ -53,7 +53,15 @@ volatile uint32_t echo_start_us;
 // Tank
 constexpr float TANK_HEIGHT_MILLI_METER = 180.0f;
 
-// Log
+// Motor
+constexpr float PUMP_OFFSET_VOLTAGE = 0.0f;
+constexpr float REF_STEPS_VOLTAGE[] = {1.5, 4.0};
+constexpr float INPUT_VOLTAGE[] = {REF_STEPS_VOLTAGE[0] + PUMP_OFFSET_VOLTAGE,
+                                   REF_STEPS_VOLTAGE[1] + PUMP_OFFSET_VOLTAGE};
+constexpr uint8_t INPUT_PWM[] = {(uint8_t)((INPUT_VOLTAGE[0] * 255.0) / 5.0),
+                                 (uint8_t)((INPUT_VOLTAGE[1] * 255.0) / 5.0)};
+
+/// Log
 typedef struct log_t {
     uint32_t time;
     float water_level_milli_meter;
@@ -98,8 +106,6 @@ void vWaterLevelTask(void*) {
     for (;;) {
         xTaskNotifyWait(NULL, NULL, NULL, portMAX_DELAY);
 
-        // uint32_t start_water = micros();
-
         float sum = 0;
         constexpr uint8_t samples = 1;
         for (uint8_t i = 0; i < samples; i++) {
@@ -108,9 +114,6 @@ void vWaterLevelTask(void*) {
         float waterLevelMilliMeter = sum / (float)samples;
 
         xQueueOverwrite(xWaterLevelQueueMilliMeter, &waterLevelMilliMeter);
-
-        // Serial.print("Delta water: ");
-        // Serial.println(micros() - start_water);
     }
 }
 
@@ -118,12 +121,6 @@ static void vMotorTask(void*) {
     // Motor
     constexpr size_t APIN = 5;
     constexpr size_t BPIN = 6;
-    constexpr float PUMP_OFFSET_VOLTAGE = 0.0f;
-    constexpr float REF_STEPS_VOLTAGE[] = {0.0, 4.0};
-    constexpr float INPUT_VOLTAGE[] = {REF_STEPS_VOLTAGE[0] + PUMP_OFFSET_VOLTAGE,
-                                       REF_STEPS_VOLTAGE[1] + PUMP_OFFSET_VOLTAGE};
-    constexpr uint8_t INPUT_PWM[] = {(uint8_t)((INPUT_VOLTAGE[0] * 255.0) / 5.0),
-                                     (uint8_t)((INPUT_VOLTAGE[1] * 255.0) / 5.0)};
 
     pinMode(APIN, OUTPUT);
     pinMode(BPIN, OUTPUT);
@@ -172,13 +169,13 @@ void vMainTask(void* pvParameters) {
     };
 
     systemPhase systemPhase = BASE_LINE;
-    constexpr uint32_t base_line_durations_milli_second = 2 * 1000;
+    constexpr uint32_t base_line_durations_milli_second = 10 * 1000;
 
     // Wait vars
     TickType_t xLastWakeTime = xTaskGetTickCount();
 
     // Log
-    Serial.println("time, water_level, motor_state");
+    Serial.println("time, water_level, motor_pwm");
     for (;;) {
         // 1. Wait
         vTaskDelayUntil(&xLastWakeTime, MAIN_PERIOD);
@@ -229,7 +226,7 @@ void vMainTask(void* pvParameters) {
         Serial.print(", ");
         Serial.print(systemLog.water_level_milli_meter);
         Serial.print(", ");
-        Serial.println(systemLog.motor_state);
+        Serial.println(INPUT_PWM[systemLog.motor_state]);
     };
 };
 
@@ -237,12 +234,6 @@ void vMainTask(void* pvParameters) {
 
 void setup() {
     Serial.begin(9600);
-    Serial.print("configTICK_RATE_HZ = ");
-    Serial.println(configTICK_RATE_HZ);
-    Serial.print("portTICK_PERIOD_MS = ");
-    Serial.println(portTICK_PERIOD_MS);
-    Serial.print("MAIN_PERIOD (ticks) = ");
-    Serial.println(MAIN_PERIOD);
 
     serial_mutex = xSemaphoreCreateMutex();
     echo_done = xSemaphoreCreateBinary();

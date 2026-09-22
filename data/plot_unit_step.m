@@ -106,3 +106,4 @@ Ts = 0.1;   % CHANGE THIS
 tau_sec = tau_samples*Ts;
 
 fprintf('Tau = %.2f seconds\n',tau_sec)
+=======
