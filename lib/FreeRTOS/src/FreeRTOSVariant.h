@@ -41,10 +41,9 @@ extern "C" {
 // System Tick - Scheduler timer
 // Use the Watchdog timer, and choose the rate at which scheduler interrupts will occur.
 
-/* Watchdog Timer is 128kHz nominal, but 120 kHz at 5V DC and 25 degrees is actually more accurate,
- * from data sheet. */
-
-#ifndef portUSE_WDTO
+// Only fall back to WDT if nothing else (e.g. portUSE_TIMER1) was selected upstream,
+// in main.cpp, before this header is first included.
+#if !defined(portUSE_WDTO) && !defined(portUSE_TIMER0) && !defined(portUSE_TIMER1)
 #define portUSE_WDTO WDTO_15MS  // portUSE_WDTO to use the Watchdog Timer for xTaskIncrementTick
 #endif
 
@@ -64,6 +63,16 @@ extern "C" {
     ((TickType_t)((uint32_t)128000 >> \
                   (portUSE_WDTO + 11)))  // 2^11 = 2048 WDT scaler for 128kHz Timer
 #define portTICK_PERIOD_MS ((TickType_t)_BV(portUSE_WDTO + 4))
+
+#elif defined(portUSE_TIMER1)
+
+// portTICK_PERIOD_MS is expected to be defined by the application (main.cpp)
+// before Arduino_FreeRTOS.h is first included.
+#ifndef portTICK_PERIOD_MS
+#error "Define portTICK_PERIOD_MS before including Arduino_FreeRTOS.h when using portUSE_TIMER1"
+#endif
+#define configTICK_RATE_HZ ((TickType_t)(1000 / portTICK_PERIOD_MS))
+
 #else
 #warning \
     "Variant configuration must define `configTICK_RATE_HZ` and `portTICK_PERIOD_MS` as either a macro or a constant"
