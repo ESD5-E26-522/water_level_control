@@ -129,6 +129,7 @@
                 ((pkgs.octave.override { enableQt = true; }).withPackages (
                   p: with p; [
                     optim
+                    datatypes
                   ]
                 ))
               ];

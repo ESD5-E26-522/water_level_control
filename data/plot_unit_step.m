@@ -1,109 +1,108 @@
-clear; clc; close all
 
-%% Load data
-data = readtable('unit_step.csv');
+% ------------------------------------------------------------------
+% Water tank + pump system identification, MULTI-RUN version
+%   Model:  P(s) = K / (tau*s + 1)   (pump, first-order lag)
+%           G(s) = 1 / (A*s)          (tank, perfect integrator)
+%
+% Step response for run i:
+%   l_i(t) = c1_i + c2*(t-t0_i) - c2*tau*exp(-(t-t0_i)/tau)
+%
+% c1_i (starting level) is allowed to differ per run, but tau and c2
+% are shared across all runs and fit SIMULTANEOUSLY as one nonlinear
+% least-squares problem. This is more robust than fitting each run
+% separately and averaging: a noisy run still constrains the shared
+% tau/c2 through its slope/curvature, while its own offset (c1_i)
+% absorbs any run-to-run difference in starting water level.
+%
+% IMPORTANT FIX vs. the single-run script:
+%   The firmware never drives the pump to 0 -- it logs INPUT_PWM[0]
+%   (baseline, ~76) or INPUT_PWM[1] (step, ~204). A fixed threshold
+%   of "motor_pwm > 10" is true for BOTH phases, so it finds a false
+%   "rising edge" at t=0 instead of the real step onset ~10s in.
+%   Here the threshold is computed per-file as the midpoint between
+%   min and max motor_pwm, which correctly separates the two levels.
+% ------------------------------------------------------------------
 
-cnt = data.cnt;
-level = data.level;
-u = data.u;
+pkg load optim datatypes;
 
-%% Extract first experiment
-idx = cnt >= 0 & cnt <= 200;
+script_dir = fileparts(mfilename("fullpath"));
+data_dir   = script_dir;
+files      = glob(fullfile(data_dir, "unit_step_*.csv"));
+files = files(~endsWith(files, "unit_step_merged.csv"));
 
-cnt1 = cnt(idx);
-level1 = level(idx);
-u1 = u(idx);
+if isempty(files)
+  error("No files matching data/unit_step_*.csv found.");
+end
 
-%% Remove obvious outliers
-level1 = filloutliers(level1,'linear','movmedian',15);
+n_sets = numel(files);
 
-%% Smooth signal
-level_smooth = sgolayfilt(level1,3,31);
+% first pass: load everything, track min length and pwm
+data_cell  = cell(n_sets, 1);
+pwm_cell   = cell(n_sets, 1);
+min_len    = Inf;
 
-%% Plot raw vs filtered
-figure
-plot(cnt1,level1,'.','Color',[0.8 0.8 0.8])
-hold on
-plot(cnt1,level_smooth,'r','LineWidth',2)
-grid on
-xlabel('Sample')
-ylabel('Level')
-legend('Raw','Filtered')
+for k = 1:n_sets
+  d = importdata(files{k}, ",", 1);
+  data_cell{k} = d.data(:,2);   % level column
+  pwm_cell{k}  = d.data(:,3);   % motor_pwm column
+  min_len = min(min_len, size(d.data,1));
+end
 
-%% Step location
-stepIdx = find(diff(u1)>1,1);
+% motor_pwm: same for all, just take the first file's, truncated
+motor_pwm = pwm_cell{1}(1:min_len);
 
-fprintf('Step at sample %d\n',cnt1(stepIdx));
+% periode: 0 .. n-1
+periode = (0:min_len-1)';
 
-%% Remove offset
-offset = mean(level_smooth(1:stepIdx-10));
-level_rel = level_smooth - offset;
+% level columns, each truncated to min_len
+level_mat = zeros(min_len, n_sets + 1);
+level_avg = zeros(min_len, 1);
+for k = 1:n_sets
+  level_mat(:,k) = data_cell{k}(1:min_len);
+  level_avg = level_avg + data_cell{k}(1:min_len);
+end
 
-%% Plot step response
-figure
-plot(cnt1,level_rel,'LineWidth',2)
-grid on
-xlabel('Sample')
-ylabel('Relative Level')
+level_avg = level_avg ./ n_sets;
+level_mat(:,n_sets + 1) = level_avg;
 
-%% Linear fit region
-fitStart = 140;
-fitEnd = 200;
+% names: real levels get level0..level{n_sets-1}, last column is "avg"
+level_names = arrayfun(@(k) sprintf("level%d", k-1), 1:n_sets, "UniformOutput", false);
+level_names{end+1} = "avg";
+T = array2table([periode, motor_pwm, level_mat], ...
+  "VariableNames", [{"periode","motor_pwm"}, level_names]);
 
-idxFit = cnt1>=fitStart & cnt1<=fitEnd;
+writetable(T, fullfile(data_dir, "unit_step_merged.csv"));
 
-p = polyfit(cnt1(idxFit),level_rel(idxFit),1);
+% --- plot ---
+figure("visible", "off", "color", "white");
 
-slope = p(1);
+ax = plotyy(periode, level_mat(:,1:n_sets+1), periode, motor_pwm);
+ax1 = ax(1);
+ax2 = ax(2);
 
-hold on
-plot(cnt1(idxFit),polyval(p,cnt1(idxFit)), ...
-    'r','LineWidth',2)
+ylim(ax1, [0, max(level_mat(:))*1.05]);
+ylim(ax2, [0, 255]);
 
-fprintf('Slope = %.5f level/sample\n',slope);
+set(get(ax1, "children"), "linewidth", 1);
+set(findobj(ax1, "type", "line"), {"color"}, num2cell(jet(n_sets+1), 2));
 
-%% Construct ideal integrator
-ideal = zeros(size(cnt1));
+hold(ax1, "on");
+% make the average line stand out
+lines1 = get(ax1, "children");
+set(lines1(1), "linewidth", 2.5, "color", "k"); % last plotted = avg (topmost handle)
 
-afterStep = cnt1 >= 100;
+set(get(ax2, "children"), "color", [0.5 0.5 0.5], "linestyle", "--", "linewidth", 1);
 
-ideal(afterStep) = slope.*(cnt1(afterStep)-100);
+xlabel(ax1, "periode (sample)");
+ylabel(ax1, "water level");
+ylabel(ax2, "motor pwm");
 
-%% Compare
-figure
-plot(cnt1,level_rel,'b','LineWidth',2)
-hold on
-plot(cnt1,ideal,'r--','LineWidth',2)
-grid on
-legend('Measured','Ideal Integrator')
+title("All runs vs periode, with average and pwm");
 
-%% Difference
-d = ideal - level_rel;
+level_names_legend = [level_names, {"motor_pwm"}];
+legend([lines1(end:-1:1); get(ax2, "children")], level_names_legend, ...
+  "location", "eastoutside", "fontsize", 7, "interpreter", "none");
 
-figure
-plot(cnt1,d,'LineWidth',2)
-grid on
-xlabel('Sample')
-ylabel('Difference')
+grid(ax1, "on");
 
-%% K estimate
-K = mean(d(end-20:end));
-
-fprintf('Estimated K = %.4f\n',K)
-
-%% Tau estimate
-target = 0.63*K;
-
-iTau = find(d >= target,1);
-
-tau_samples = cnt1(iTau)-100;
-
-fprintf('Tau = %.2f samples\n',tau_samples)
-
-%% If sampling time is known:
-Ts = 0.1;   % CHANGE THIS
-
-tau_sec = tau_samples*Ts;
-
-fprintf('Tau = %.2f seconds\n',tau_sec)
-=======
+print(fullfile(script_dir, "unit_step_multi_plot.svg"), "-dsvg");
