@@ -38,11 +38,6 @@ static_assert(pdMS_TO_TICKS(MAIN_PERIOD_MS) > 0, "The periode is shorter than on
 constexpr TickType_t MAIN_PERIOD = pdMS_TO_TICKS(MAIN_PERIOD_MS);
 
 // Ultrasound
-// attach pin D2 Arduino to pin Echo of HC-SR04 (Brown)
-constexpr size_t ECHO_PIN = 2;
-// attach pin D3 Arduino to pin Trig of HC-SR04 (Orange)
-constexpr size_t TRIG_PIN = 3;
-
 constexpr float SPEED_OF_SOUND_AIR_MM_PER_SECOND = 343e3;
 constexpr float ROUND_TRIP_CONST_MILLI_METER_PER_MICRO_SECOND =
     SPEED_OF_SOUND_AIR_MM_PER_SECOND / (1e6 * 2.0f);
@@ -54,19 +49,32 @@ volatile uint32_t echo_start_us;
 constexpr float TANK_HEIGHT_MILLI_METER = 180.0f;
 
 // Motor
-constexpr float PUMP_OFFSET_VOLTAGE = 0.0f;
-constexpr float REF_STEPS_VOLTAGE[] = {1.5, 4.0};
-constexpr float INPUT_VOLTAGE[] = {REF_STEPS_VOLTAGE[0] + PUMP_OFFSET_VOLTAGE,
-                                   REF_STEPS_VOLTAGE[1] + PUMP_OFFSET_VOLTAGE};
-constexpr uint8_t INPUT_PWM[] = {(uint8_t)((INPUT_VOLTAGE[0] * 255.0) / 5.0),
-                                 (uint8_t)((INPUT_VOLTAGE[1] * 255.0) / 5.0)};
+constexpr uint8_t PUMP_OFFSET_PWM = 76;
 
-/// Log
-typedef struct log_t {
-    uint32_t time;
-    float water_level_milli_meter;
-    uint8_t motor_state;
-} log_t;
+// attach pin D2 Arduino to pin Echo of HC-SR04 (Brown)
+constexpr size_t ECHO_PIN = 2;
+// attach pin D3 Arduino to pin Trig of HC-SR04 (Orange)
+constexpr size_t TRIG_PIN = 3;
+
+// Refernce
+constexpr float REFERENCE_MILLI_METER = 100.0f;
+
+typedef struct control_outputs {
+    float outputPWM;
+    uint8_t resultPWM;
+} control_outputs;
+
+static void printCol(float v, uint8_t width, uint8_t prec) {
+    char buf[16];
+    dtostrf(v, width, prec, buf);  // pads with leading spaces
+    Serial.print(buf);
+}
+
+static void printCol(int v, uint8_t width) {
+    char buf[8];
+    snprintf(buf, sizeof(buf), "%*d", width, v);
+    Serial.print(buf);
+}
 
 void echoIsr() {
     if (digitalRead(ECHO_PIN)) {
@@ -78,26 +86,6 @@ void echoIsr() {
     }
 }
 
-float measure_water_level_once_mm() {
-    xQueueReset(xEchoTimeQueueMicroSecond);  // drop any stale echo width
-
-    digitalWrite(TRIG_PIN, LOW);
-    delayMicroseconds(2);
-    digitalWrite(TRIG_PIN, HIGH);
-    delayMicroseconds(10);
-    digitalWrite(TRIG_PIN, LOW);
-
-    // Task sleeps here until the ISR signals the falling edge
-    uint32_t echo_time_us = 0.0f;
-    if (xQueueReceive(xEchoTimeQueueMicroSecond, &echo_time_us, pdMS_TO_TICKS(40)) != pdTRUE) {
-        // continue;  // timeout, no echo — skip this cycle
-    }
-
-    float distanceMilliMeter = echo_time_us * ROUND_TRIP_CONST_MILLI_METER_PER_MICRO_SECOND;
-    float waterLevelMilliMeter = TANK_HEIGHT_MILLI_METER - distanceMilliMeter;
-    return waterLevelMilliMeter;
-}
-
 void vWaterLevelTask(void*) {
     pinMode(TRIG_PIN, OUTPUT);
     pinMode(ECHO_PIN, INPUT);
@@ -106,12 +94,22 @@ void vWaterLevelTask(void*) {
     for (;;) {
         xTaskNotifyWait(NULL, NULL, NULL, portMAX_DELAY);
 
-        float sum = 0;
-        constexpr uint8_t samples = 1;
-        for (uint8_t i = 0; i < samples; i++) {
-            sum += measure_water_level_once_mm();
+        xQueueReset(xEchoTimeQueueMicroSecond);  // drop any stale echo width
+
+        digitalWrite(TRIG_PIN, LOW);
+        delayMicroseconds(2);
+        digitalWrite(TRIG_PIN, HIGH);
+        delayMicroseconds(10);
+        digitalWrite(TRIG_PIN, LOW);
+
+        // Task sleeps here until the ISR signals the falling edge
+        uint32_t echo_time_us = 0.0f;
+        if (xQueueReceive(xEchoTimeQueueMicroSecond, &echo_time_us, pdMS_TO_TICKS(40)) != pdTRUE) {
+            continue;  // timeout, no echo — skip this cycle
         }
-        float waterLevelMilliMeter = sum / (float)samples;
+
+        float distanceMilliMeter = echo_time_us * ROUND_TRIP_CONST_MILLI_METER_PER_MICRO_SECOND;
+        float waterLevelMilliMeter = TANK_HEIGHT_MILLI_METER - distanceMilliMeter;
 
         xQueueOverwrite(xWaterLevelQueueMilliMeter, &waterLevelMilliMeter);
     }
@@ -129,53 +127,106 @@ static void vMotorTask(void*) {
     analogWrite(BPIN, 0);
 
     for (;;) {
-        uint32_t on;
-        xTaskNotifyWait(0, 0, &on, portMAX_DELAY);  // command: 0 = off, 1 = on
-        analogWrite(APIN, on ? INPUT_PWM[1] : INPUT_PWM[0]);
+        uint32_t pwm;
+        xTaskNotifyWait(0, 0, &pwm, portMAX_DELAY);  // command: 0 = off, 1 = on
+
+        uint8_t motor_pwm = 0;
+        if (pwm > 255) {
+            motor_pwm = 255;
+        } else if (pwm < PUMP_OFFSET_PWM) {
+            motor_pwm = PUMP_OFFSET_PWM;
+        } else {
+            motor_pwm = pwm;
+        }
+
+        analogWrite(APIN, motor_pwm);
         analogWrite(BPIN, 0);
-        digitalWrite(13, on);
+        digitalWrite(LED_BUILTIN, (motor_pwm == PUMP_OFFSET_PWM) ? LOW : HIGH);
     }
 }
 
-void vMainTask(void* pvParameters) {
-    // Phases
-    // 1: Base line ( 2 s )
-    // 2: Step ( - )
+control_outputs xControlBlock(float outputMinus1PWM, float error0MilliMeter,
+                              float errorMinus1MilliMeter) {
+    // D(s) = Kp + 1/s * Ki
 
-    // Phase length ( 100 ms )
+    // u[n] = u[n-1] + Kp*e[n] + (Ki * T - Kp) * e[n-1])
+    // u[n] + offset = (u[n-1] + offset) + Kp*e[n] + (Ki * T - Kp) * e[n-1])
+
+    // PID constants
+
+    constexpr float Kp = 1.0f;
+    constexpr float Ki = 0.02f;
+
+    // Write diffence equation
+    int16_t outputPWM =
+        (int16_t)(outputMinus1PWM + Kp * error0MilliMeter - Kp * errorMinus1MilliMeter +
+                  (Ki * (float)MAIN_PERIOD_MS) * errorMinus1MilliMeter);
+
+    // Clamp
+    control_outputs results;
+    if (outputPWM > 255) {
+        results.resultPWM = 255;
+        // Reset intergration
+        results.outputPWM = 255;
+    } else if (outputPWM < 0) {
+        results.resultPWM = 0;
+        results.outputPWM = 0;
+    } else {
+        results.resultPWM = outputPWM;
+        results.outputPWM = outputPWM;
+    }
+
+    // DOES not WORKY
+    // constexpr float Kt = 1.0f;
+    // float outputMinus1WithClamp = 0.0;
+    // if (outputMinus1PWM > 255.0) {
+    //     outputMinus1WithClamp = 255.0f;
+    // } else if (outputMinus1PWM < 0.0) {
+    //     outputMinus1WithClamp = 0.0;
+    // } else {
+    //     outputMinus1WithClamp = outputMinus1PWM;
+    // }
+
+    // int16_t outputWithClamp =
+    //     (int16_t)(error0MilliMeter * Kp +
+    //               errorMinus1MilliMeter * (-Kp + Ki * (float)MAIN_PERIOD_MS) +
+    //               Ki * Kt * (float)MAIN_PERIOD_MS * (outputMinus1WithClamp - outputMinus1PWM) +
+    //               outputMinus1PWM);
+
+    // control_outputs results;
+    // results.outputPWM = outputWithClamp;
+    // if (outputWithClamp > 255) {
+    //     results.resultPWM = 255;
+    //     // Reset intergration
+    // } else if (outputWithClamp < 0) {
+    //     results.resultPWM = 0;
+    // } else {
+    //     results.resultPWM = outputWithClamp;
+    // }
+
+    return results;
+}
+
+void vMainTask(void* pvParameters) {
+    // Phase length ( 60 ms )
     // What to do in a phase
     // 1. Wait with TaskDelay
     // 2. Ask a water level messure
-    // 3. Get time
-    // 4. Calc phase
-    // 5. Tell the motor its state
-    // 6. Wait for water level messurement
-    // 7. Log CSV
+    // 3. Wait for water level messurement
+    // 4. Calc error signal
+    // 5. Send error into Control block D(t)
+    // 6 Send new pwm value for motor
 
-    // log with CSV
-    //
-    // ```CSV
-    // time, water_level, motor_state
-    // 0,200,0
-    // 100,200,0
-    // 200,220,1
-    // 300,240,1
-    // ```
+    // log
+    Serial.println(F("   level    out[n]  out[n-1]    err[n]  err[n-1]  pwm"));
 
-    // Phases
-    enum systemPhase {
-        BASE_LINE,
-        STEP,
-    };
-
-    systemPhase systemPhase = BASE_LINE;
-    constexpr uint32_t base_line_durations_milli_second = 10 * 1000;
+    // Control Saveings
+    float outputMinus1PWM = PUMP_OFFSET_PWM;
+    float error0MilliMeter = 0;
+    float errorMinus1MilliMeter = 0;
 
     // Wait vars
     TickType_t xLastWakeTime = xTaskGetTickCount();
-
-    // Log
-    Serial.println("time, water_level, motor_pwm");
     for (;;) {
         // 1. Wait
         vTaskDelayUntil(&xLastWakeTime, MAIN_PERIOD);
@@ -186,47 +237,37 @@ void vMainTask(void* pvParameters) {
         // Get new messurement from vWaterLevelTask
         xTaskNotifyGive(xWaterLevelHandle);
 
-        // 3. get time
-        log_t systemLog;
-        systemLog.time = millis();
-
-        // 4. Calc phase
-        if (millis() > base_line_durations_milli_second) {
-            systemPhase = STEP;
-        }
-
-        // 5. Tell motor its state
-        uint8_t on;
-        switch (systemPhase) {
-            case BASE_LINE:
-                on = 0;
-                break;
-            case STEP:
-                on = 1;
-                break;
-            default:
-                on = 0;
-                break;
-        };
-        systemLog.motor_state = on;
-        xTaskNotify(xMotorHandle, (uint32_t)on, eSetValueWithOverwrite);
-
-        // 6.
+        // 3.Get water_level
         // reset distance
-        float distanceMilliSecond;
-        while (xQueueReceive(xWaterLevelQueueMilliMeter, &(distanceMilliSecond), portMAX_DELAY) !=
+        float distanceMilliMeter;
+        while (xQueueReceive(xWaterLevelQueueMilliMeter, &(distanceMilliMeter), portMAX_DELAY) !=
                pdPASS) {
         }
-        systemLog.water_level_milli_meter = distanceMilliSecond;
 
-        systemLog.motor_state = on;
+        // 4. Get Error
+        errorMinus1MilliMeter = error0MilliMeter;
+        error0MilliMeter = REFERENCE_MILLI_METER - distanceMilliMeter;
 
-        // 7. Serial print log
-        Serial.print(systemLog.time);
+        // 5. Control
+        control_outputs pwm =
+            xControlBlock(outputMinus1PWM, error0MilliMeter, errorMinus1MilliMeter);
+        outputMinus1PWM = pwm.outputPWM;
+
+        // 5. Tell motor its state
+        xTaskNotify(xMotorHandle, (uint32_t)pwm.resultPWM, eSetValueWithOverwrite);
+
+        Serial.print(distanceMilliMeter);
         Serial.print(", ");
-        Serial.print(systemLog.water_level_milli_meter);
+        Serial.print(pwm.outputPWM);
         Serial.print(", ");
-        Serial.println(INPUT_PWM[systemLog.motor_state]);
+        Serial.print(outputMinus1PWM);
+        Serial.print(", ");
+        Serial.print(error0MilliMeter);
+        Serial.print(", ");
+        Serial.print(errorMinus1MilliMeter);
+        Serial.print(", ");
+        Serial.print(pwm.resultPWM);
+        Serial.println();
     };
 };
 
